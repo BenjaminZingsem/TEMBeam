@@ -38,6 +38,54 @@ or numerical convergence. Use trusted input files; local map paths are
 relative to the working directory. Review file paths and machine information
 in provenance before sharing results.
 
+## Audit a magnetic lens before transferring its calibration
+
+Two lenses labelled with the same peak field and width can have different
+axial integrals. Compare **isolated on-axis models** without running a scene:
+
+```sh
+tembeam lens-profile --peak "150 mT" --center-z "4 cm" --scale "2 mm" --to-cutoff 20
+tembeam lens-profile --peak="-150 mT" --center-z "4 cm" --hwhm "2 mm" --cutoff 20 --to-full --match integral
+```
+
+For `x = (z - center_z) / scale`, the full Glaser shape is `1 / (1 + x²)`.
+A finite cutoff `N > 0` in **scale lengths** subtracts the edge field and
+renormalizes the peak: `(1 - (x/N)²) / (1 + x²)` inside `|x| < N`, zero
+elsewhere. This is not a hard window applied to the original bell. The
+half-width at half maximum (HWHM) of that normalized shape is
+`scale × N / sqrt(N² + 2)`, versus `scale` for the full profile.
+
+- Omit `--cutoff` for a full source. Supply **one** of `--scale` or `--hwhm`.
+  A conversion keeps that particular width and the axial centre fixed.
+- The JSON report gives SI units, signed central field and support
+  (`null` means unbounded). The moments are `∫Bz dz` and `∫Bz² dz`
+  from −∞ to +∞ along increasing global z, not the square of the integral.
+- `--match peak` (default) holds the central field fixed. At fixed scale
+  and cutoff 20 this retains about 93.88% of the full signed integral and
+  99.54% of its squared-field integral. `--match integral` or
+  `--match squared-integral` instead solves for a new peak preserving
+  the chosen moment and original polarity. Matching one moment does not
+  guarantee equal trajectories, especially with overlapping fields.
+
+At constant beam momentum the signed integral controls paraxial Larmor
+rotation, while the squared-field integral sets the weak, thin-lens
+focusing power. These are different calibration targets. In particular,
+reversing the field reverses rotation without changing that focusing power.
+
+```python
+from tembeam.lens_profile import GlaserProfile
+
+lens = GlaserProfile(peak="150 mT", center_z="4 cm", width="2 mm", width_kind="scale")
+finite = lens.convert(20, match="integral")
+print(finite.audit())
+```
+
+The report is **not** a field descriptor. Finite profiles have derivative
+jumps at the joins. This command does not assign physical validity outside
+a measured domain, derive off-axis fields or change transport. The existing
+`glaser_round_lens` scene field remains the full profile with a separately
+declared validity domain; that domain is not a field cutoff.
+
 ## Native acceleration
 
 This repository ships source, not native binaries. Use a Rust toolchain

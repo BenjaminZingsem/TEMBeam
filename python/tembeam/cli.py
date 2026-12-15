@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from .backend import _native_executor, _native_module_and_report
 from .fields import UniformField
+from .lens_profile import GlaserProfile
 from .reports import SimulationResult
 from .schema import result_json_schema, scene_json_schema
 from .settings import SolverSettings
@@ -115,6 +116,20 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {Simulation.package_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("backends", help="show available backends and precision modes")
+    lens = commands.add_parser("lens-profile", help="audit an isolated axial Glaser profile",
+                               description="Compare signed on-axis moments; no particle transport.")
+    lens.add_argument("--peak", required=True, help="signed central Bz, e.g. '150 mT'")
+    lens.add_argument("--center-z", required=True, help="global axial centre, e.g. '4 cm'")
+    width = lens.add_mutually_exclusive_group(required=True)
+    width.add_argument("--scale", help="underlying Glaser length scale, e.g. '2 mm'")
+    width.add_argument("--hwhm", help="half-width at half maximum of the chosen shape")
+    lens.add_argument("--cutoff", type=float, metavar="N",
+                      help="input cutoff in scale lengths; omit for full profile")
+    target = lens.add_mutually_exclusive_group()
+    target.add_argument("--to-cutoff", type=float, metavar="N", help="compare to finite profile")
+    target.add_argument("--to-full", action="store_true", help="compare to full profile")
+    lens.add_argument("--match", choices=("peak", "integral", "squared-integral"),
+                      help="quantity to preserve on conversion (default: peak)")
     schema = commands.add_parser("schema", help="print a canonical JSON Schema")
     schema.add_argument("kind", choices=("scene", "result"))
     init = commands.add_parser("init", help="write a 300 keV magnetic deflection scene")
@@ -134,6 +149,20 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _execute(args: argparse.Namespace) -> dict:
+    if args.command == "lens-profile":
+        use_scale = args.scale is not None
+        profile = GlaserProfile(
+            peak=args.peak, center_z=args.center_z,
+            width=args.scale if use_scale else args.hwhm,
+            width_kind="scale" if use_scale else "hwhm", cutoff_scales=args.cutoff,
+        )
+        report = {"source": profile.audit()}
+        if args.to_full or args.to_cutoff is not None:
+            match = args.match or "peak"
+            report.update(match=match, target=profile.convert(args.to_cutoff, match).audit())
+        elif args.match:
+            raise ValueError("--match needs --to-full or --to-cutoff")
+        return report
     if args.command == "backends":
         return _backends()
     if args.command == "schema":
