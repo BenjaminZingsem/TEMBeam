@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tembeam"
+version = "0.1.0"
+description = "Unit-aware relativistic electron transport for TEM optics"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "TEMBeam contributors" }]
+dependencies = [
+  "numpy>=1.26,<3",
+  "pint>=0.24,<1",
+  "pydantic>=2.8,<3",
+]
+
+[project.scripts]
+tembeam = "tembeam.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/tembeam"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/python/tembeam/*.py", "/README.md", "/LICENSE", "/pyproject.toml"]

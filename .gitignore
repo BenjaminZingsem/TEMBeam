@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.dylib
+*.whl
+*.egg-info/
+target/
+build/
+dist/
+*.npz
+*.npy
+*.json
