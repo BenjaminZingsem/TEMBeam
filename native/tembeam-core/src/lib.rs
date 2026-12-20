@@ -144,6 +144,8 @@ pub fn run_weighted_point_coulomb_cuda_v1(
 #[cfg(feature = "python")]
 mod python;
 #[cfg(feature = "python")]
+mod round_lens_map;
+#[cfg(feature = "python")]
 mod python_phasor_map;
 #[cfg(feature = "python")]
 mod python_time_partitions;

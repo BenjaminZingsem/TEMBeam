@@ -86,6 +86,123 @@ a measured domain, derive off-axis fields or change transport. The existing
 `glaser_round_lens` scene field remains the full profile with a separately
 declared validity domain; that domain is not a field cutoff.
 
+## Reuse a local ray map
+
+With the rebuilt Rust extension, `tembeam transfer-map` transports fixed-energy,
+forward-going rays through smooth **coaxial** Glaser lenses in +z. A full
+Lorentz slope equation is stepped in z with RK4. The solver propagates
+multivariate Taylor coefficients around a chosen central ray, including mixed
+terms. A cubic expansion has 35 terms per output; fifth order has 126.
+
+For example, save this as `section.json`:
+
+```json
+{
+  "kinetic_energy": "300 keV",
+  "start_z": "-8 mm", "stop_z": "8 mm",
+  "radius": "0.8 mm", "max_slope": 0.18,
+  "steps": 512, "field_order": 7,
+  "lenses": [{
+    "peak_magnetic_field": "0.35 T",
+    "characteristic_length": "2 mm",
+    "validity_radius": "0.8 mm",
+    "validity_axial_domain": ["-10 mm", "10 mm"]
+  }]
+}
+```
+
+Create a set of input rays using Python:
+
+```python
+import numpy as np
+rng = np.random.default_rng(42)
+q = rng.uniform(-1, 1, (1024, 4)) * [100e-6, 100e-6, .01, .01]
+np.save("rays.npy", q)
+```
+
+```sh
+tembeam transfer-map section.json rays.npy --half-widths-si 0.0001 0.0001 0.01 0.01 --order 5 --check -o comparison.npz
+tembeam transfer-map section.json rays.npy --direct -o direct.npz
+```
+
+Rows, the optional `--chief-si` (zero by default) and the four positive
+half-widths use **x in metres, y in metres, px/pz and py/pz**. The slopes
+are dimensionless, not angles in degrees. The map uses normalized offsets;
+it refuses inputs outside the box. `--check` also traces all supplied rays,
+writing `predicted`, `direct` and `audit_json` to one new archive. Inspect
+`comparison.same_grid_errors` for maximum and RMS position and slope errors.
+The default map degree is 3. Reuse a built map for more samples:
+
+```python
+from pathlib import Path
+from tembeam.transfer_maps import RoundLensSection
+model = RoundLensSection.model_validate_json(Path("section.json").read_bytes())
+section = model.prepare()
+optics = section.expand_si([0.0]*4, [1e-4, 1e-4, .01, .01], order=5)
+print(optics.compare_si(q[:32]))
+out = optics.predict_si(q)
+```
+
+Choose three controls independently:
+
+- `steps` sets the axial integration grid. Double it to check convergence.
+- `field_order` sets the radial truncation of the **section** field. Order 3
+  (default) reproduces the scene lens law. Orders 5, 7 and 9 use additional
+  derivatives of its prescribed on-axis profile. They do not change the
+  standard scene solver. The section must fit inside each lens validity
+  region and have radius strictly smaller than every Glaser length scale.
+- `--order` changes the ray expansion, not the field. Check independent rays
+  at the centre, edges and interior. If the error matters for the requested
+  observable, try smaller boxes, higher degree or direct tracing. A small
+  same-grid residual does not check the integration grid or the lens model.
+
+The Rust section and map builder use FP64 CPU even in a CUDA build; evaluation
+of the stored polynomial uses NumPy. Rebuild after changing any optical state.
+The radius and slope checks apply at sampled stages, using conservative sums
+of absolute polynomial coefficients for a map. These checks do not certify
+continuous containment. This method has no hard stops, loss events, reversal,
+electric fields, time dependence, spin or phase. Use ordinary scene transport
+for direct time stepping. Map terms are local geometric derivatives, not a
+unique set of calibrated microscope aberrations.
+
+## Form an image from a complex exit wave
+
+Use an independently prepared 2D complex NumPy array (y,x). For a reproducible
+pure-phase example with unit incident intensity:
+
+```python
+import numpy as np
+x = np.arange(256)
+wave = np.broadcast_to(np.exp(0.1j * np.cos(2*np.pi*8*x/256)), (256, 256))
+np.save("exit.npy", wave)
+```
+
+```sh
+tembeam phase-contrast exit.npy --energy "300 keV" --pixel-size "25 pm" --defocus "10 nm" --aperture "10 mrad" -o image.npz
+```
+
+```python
+import json
+with np.load("image.npz", allow_pickle=False) as image:
+    print(image["intensity"].min(), image["intensity"].max())
+    print(json.loads(str(image["audit_json"]))["warnings"])
+```
+
+The Python API is `tembeam.coherent_imaging.CoherentImaging(...).apply(wave)`.
+Positive defocus is downstream. With `s = wavelength × spatial frequency`,
+the field-free transfer phase relative to the axial carrier is
+`2π z (sqrt(1-s²) − 1) / wavelength`. The default angular spectrum uses
+this dispersion for the represented propagating modes. Compare with
+`--propagation paraxial`. Optional `--cs` adds the small-angle phase
+`−π Cs s⁴ / (2 wavelength)`. The circular pupil uses its semi-angle.
+
+This CPU readout saves the resulting complex `wave`, point `intensity` and
+`audit_json`. It assumes a periodic field of view, one coherent mode, square
+object-referred pixels and no detector response. Check larger windows and
+finer sampling, including intensity aliasing. A particle density cannot
+supply the missing exit-wave phase. No specimen interaction, magnetic phase
+or partial coherence is inferred.
+
 ## Native acceleration
 
 This repository ships source, not native binaries. Use a Rust toolchain

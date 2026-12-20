@@ -7,6 +7,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 
@@ -108,6 +109,64 @@ def _publish(path: Path, model: Simulation | SimulationResult) -> None:
             os.link(tmp, path)
 
 
+def _array(path: Path):
+    import numpy as np
+
+    with path.open("rb") as stream:
+        return np.lib.format.read_array(stream, allow_pickle=False)
+
+
+def _save_arrays(path: Path, source, audit: dict, **data) -> dict:
+    import hashlib
+    import numpy as np
+
+    audit = {**audit, "input_shape": list(source.shape), "input_dtype": source.dtype.str,
+             "input_c_order_sha256": hashlib.sha256(np.ascontiguousarray(source)).hexdigest()}
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".tembeam-") as directory:
+        tmp = Path(directory) / "data.npz"
+        np.savez(tmp, audit_json=json.dumps(audit, allow_nan=False, sort_keys=True), **data)
+        if os.name == "nt":
+            tmp.rename(path)
+        else:
+            os.link(tmp, path)
+    return {"output": str(path), "arrays": sorted(data), **audit}
+
+
+def _imaging(args):
+    from .coherent_imaging import CoherentImaging
+
+    _check_destination(args.output)
+    model = CoherentImaging(kinetic_energy=args.energy, pixel_size=args.pixel_size,
+                            defocus=args.defocus, spherical_aberration=args.cs,
+                            aperture=args.aperture, propagation=args.propagation)
+    source = _array(args.wave)
+    result = model.apply(source)
+    return _save_arrays(args.output, source, result.audit, wave=result.wave, intensity=result.intensity)
+
+
+def _transfer(args):
+    from .transfer_maps import RoundLensSection
+
+    _check_destination(args.output)
+    section = RoundLensSection.model_validate_json(args.section.read_bytes()).prepare()
+    rays = _array(args.rays)
+    if args.direct:
+        if args.check or args.half_widths_si is not None or args.chief_si is not None or args.order:
+            raise ValueError("--direct does not take expansion or comparison options")
+        audit = {**section.audit(), "method": "round_lens_direct_v1",
+                 "limits": "RK4 in +z; sampled stages only. No events, phase or error guarantee."}
+        return _save_arrays(args.output, rays, audit, direct=section.trace_si(rays))
+    if args.half_widths_si is None:
+        raise ValueError("specify --half-widths-si X Y U V or --direct")
+    model = section.expand_si(args.chief_si or [0.] * 4, args.half_widths_si, order=args.order or 3)
+    audit = model.audit()
+    outputs = {"predicted": model.predict_si(rays)}
+    if args.check:
+        outputs["direct"] = section.trace_si(rays)
+        audit["comparison"] = model._compare(rays, outputs["direct"])
+    return _save_arrays(args.output, rays, audit, **outputs)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tembeam", description="Relativistic electron transport from a JSON scene.",
@@ -116,6 +175,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {Simulation.package_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("backends", help="show available backends and precision modes")
+    wave = commands.add_parser("phase-contrast", help="form a coherent image from an exit wave")
+    wave.add_argument("wave", type=Path, help="complex 2D NumPy .npy, (y,x)")
+    wave.add_argument("--energy", required=True, help="electron kinetic energy, e.g. '300 keV'")
+    wave.add_argument("--pixel-size", required=True, help="object-plane pitch, e.g. '0.025 nm'")
+    wave.add_argument("--defocus", default="0 m", help="positive downstream")
+    wave.add_argument("--cs", default="0 m", help="signed spherical aberration coefficient")
+    wave.add_argument("--aperture", help="circular semi-angle, e.g. '10 mrad'")
+    wave.add_argument("--propagation", choices=("angular_spectrum", "paraxial"), default="angular_spectrum")
+    wave.add_argument("-o", "--output", required=True, type=Path, help="new .npz archive")
+    transfer = commands.add_parser("transfer-map", help="static round-lens map or direct axial RK4")
+    transfer.add_argument("section", type=Path, help="RoundLensSection JSON")
+    transfer.add_argument("rays", type=Path, help="N x 4 NumPy .npy in x_m, y_m, px/pz, py/pz")
+    transfer.add_argument("--chief-si", nargs=4, type=float, metavar=("X", "Y", "U", "V"))
+    transfer.add_argument("--half-widths-si", nargs=4, type=float, metavar=("X", "Y", "U", "V"))
+    transfer.add_argument("--order", type=int, choices=(3, 5), help="ray expansion degree (default 3)")
+    transfer.add_argument("--direct", action="store_true", help="trace each input instead of mapping")
+    transfer.add_argument("--check", action="store_true", help="also save and compare same-step direct rays")
+    transfer.add_argument("-o", "--output", required=True, type=Path, help="new .npz archive")
     lens = commands.add_parser("lens-profile", help="audit an isolated axial Glaser profile",
                                description="Compare signed on-axis moments; no particle transport.")
     lens.add_argument("--peak", required=True, help="signed central Bz, e.g. '150 mT'")
@@ -149,6 +226,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _execute(args: argparse.Namespace) -> dict:
+    if args.command == "phase-contrast":
+        return _imaging(args)
+    if args.command == "transfer-map":
+        return _transfer(args)
     if args.command == "lens-profile":
         use_scale = args.scale is not None
         profile = GlaserProfile(
@@ -190,7 +271,13 @@ def _execute(args: argparse.Namespace) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    tokens = sys.argv[1:] if argv is None else argv
+    if tokens and tokens[0] == "transfer-map":
+        # argparse can misclassify negative scientific notation as a flag.
+        # float accepts leading whitespace, including for subnormal values.
+        tokens = [" " + s if re.fullmatch(r"-(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+", s) else s
+                  for s in tokens]
+    args = _parser().parse_args(tokens)
     try:
         payload = _execute(args)
         print(json.dumps(payload, indent=2, allow_nan=False))
@@ -200,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in error.errors(include_input=False, include_url=False):
             location = ".".join(map(str, item["loc"]))
             print(f"tembeam: {location or 'input'}: {item['msg']}", file=sys.stderr)
-    except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError, PintError) as error:
+    except (OSError, EOFError, ValueError, RuntimeError, TypeError, ArithmeticError, PintError) as error:
         print(f"tembeam: {error}", file=sys.stderr)
     except KeyboardInterrupt:
         return 130

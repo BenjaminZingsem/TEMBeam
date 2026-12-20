@@ -5559,6 +5559,7 @@ pub(crate) fn to_python_error(error: SimulationError) -> PyErr {
 
 #[pymodule]
 fn tembeam_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    crate::round_lens_map::register(module)?;
     crate::python_phasor_map::register(module.py(), module)?;
     crate::python_time_transport::register(module)?;
     module.add_class::<PyPreparedStaticFieldProgramV2>()?;
