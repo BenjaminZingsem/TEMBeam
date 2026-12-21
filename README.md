@@ -165,6 +165,104 @@ electric fields, time dependence, spin or phase. Use ordinary scene transport
 for direct time stepping. Map terms are local geometric derivatives, not a
 unique set of calibrated microscope aberrations.
 
+### Check the optical approximation before reusing a map
+
+An ordinary ray gives one endpoint. A Taylor map propagates its sensitivity
+to four initial coordinates, including mixed terms. A polynomial is cheap
+to reuse for more bundles through the same smooth optics. Rebuild after
+changing energy, section, expansion point, field or aperture of validity.
+
+```sh
+tembeam transfer-map section.json rays.npy --half-widths-si 0.0001 0.0001 0.01 0.01 --order 3 --screen-si 1e-10 1e-7 --refinements 3 --halvings 2 --check -o screened.npz
+```
+
+The two positive tolerances are transverse distance in metres and the
+dimensionless norm of slope differences. Screening is opt-in. The output
+contains `states` in original row order, `used_map` (false means direct),
+and `audit_json`. With `--check`, `direct` uses the selected section.
+The original and selected optics and each decision are recorded.
+
+- The screen tests the centre, eight face centres, 16 corners and 16 half-radius
+  interior points of each nested box. It uses a separate fifth-order integrator
+  in transverse direction cosines with a closed-form harmonic continuation
+  of the specified Glaser field. The independent step-doubling shift must
+  be at most 10% of each tolerance.
+- Direct RK4 must agree with the independent result before and after mesh
+  doubling, and with its doubled mesh, to 50% of each tolerance. Each allowed
+  retry doubles the step count and raises the radial order by two up to 9.
+  This changes only the diagnostic section, never the main solver. With no
+  retries (default) inadequate resolution raises an error.
+- Require the map to agree with the direct sample to 50% and with the
+  independent sample to 90%. Reduce all four input half-widths together,
+  up to two halvings by default. Failed inner checks disqualify larger boxes.
+  Trace the remaining in-box rays directly; with no passing box trace them all.
+  If a polynomial cannot fit the section domain, try the next smaller box.
+  Invalid direct rays or failed independent checks still fail the batch.
+- These are probes, **not error bounds**. Check separate rays, the beam
+  distribution and relevant observables. The harmonic extension tests the
+  assumed on-axis profile, not real lens hardware. The unscreened CPU map
+  also checks direct trajectories at its own grid for every request if
+  stage bounds including estimated omitted terms use more than 95% of the
+  radius or slope limit. The Rust builder tracks absolute sums by degree
+  through products and uses the residual of the squared polynomial for
+  square roots. These floating-point estimates are not rigorous intervals.
+  Rebuild the native extension with the matching 0.2.0 sources.
+
+```python
+from tembeam.transfer_validation import screen_si
+screen = screen_si(model, [0.]*4, [1e-4, 1e-4, .01, .01],
+                   position_tolerance_m=1e-10, slope_tolerance=1e-7, refinements=3)
+states, used_map = screen.transport_si(q)
+print(screen.evidence)
+```
+
+### Optional GPU evaluation
+
+The Rust builder and direct axial solver stay on CPU. For large batches,
+install CuPy with a compatible CUDA runtime, driver and NVRTC separately
+(tested with CuPy 14, CUDA 12). Use `--cuda 0` on an unscreened map; add
+`--check` to compare actual GPU results with the CPU polynomial and direct
+rays. CUDA and `--screen-si` are separate modes. Maps requiring direct
+boundary checks cannot run on this GPU path.
+
+```python
+from tembeam.map_acceleration import CudaTransferMap
+cached = CudaTransferMap(optics, device=0)
+out = cached.predict_si(q)  # includes transfers to and from the GPU
+# Alternatively, for a CuPy float64 array on that device:
+# out_device = cached.predict_device_si(q_device)
+```
+
+By default arithmetic is FP64. With `precision="mixed"` or `--mixed`, only
+nonlinear terms use FP32. Test the change against the observable and domain
+of interest. Time setup separately from warm reuse. For device input, order
+producer streams before evaluation; the call synchronizes to check status.
+There is no automatic backend switch.
+
+## Propagate a wave through electrostatic slices
+
+```python
+import numpy as np
+x = np.arange(256)
+np.save("entrance.npy", np.ones((256,256), dtype=complex))
+np.save("potential.npy", np.broadcast_to(5*np.cos(2*np.pi*8*x/256), (3,256,256)))
+```
+
+```sh
+tembeam multislice entrance.npy potential.npy --energy "300 keV" --pixel-size "25 pm" --slice-thickness "1 nm" --substeps 4 -o transmitted.npz
+```
+
+The Python API is `tembeam.wave_transport.ElectrostaticMultislice(...).apply(entrance, potential)`.
+Use a complex entrance envelope (y,x) and real **volts** (z,y,x) relative
+to vacuum, ordered downstream. Each slab has constant potential along z.
+The solver alternates half Fresnel propagation, a full phase advance
+`+e phi dz / (hbar v)` for the electron and another half propagation.
+This periodic scalar reference uses weak electrostatic coupling, no magnetic
+field, absorption or spin. It rejects peak potential energy above 1% of
+kinetic energy. This cutoff does not certify accuracy. Refine pixels,
+window and physical slices as well as splitting steps. Inspect `audit_json`.
+Save `np.load("transmitted.npz")["wave"]` to a new .npy for the imaging step.
+
 ## Form an image from a complex exit wave
 
 Use an independently prepared 2D complex NumPy array (y,x). For a reproducible
@@ -194,7 +292,8 @@ the field-free transfer phase relative to the axial carrier is
 `2π z (sqrt(1-s²) − 1) / wavelength`. The default angular spectrum uses
 this dispersion for the represented propagating modes. Compare with
 `--propagation paraxial`. Optional `--cs` adds the small-angle phase
-`−π Cs s⁴ / (2 wavelength)`. The circular pupil uses its semi-angle.
+`−π Cs s⁴ / (2 wavelength)`. The circular pupil includes its edge with an
+eight-ULP allowance in the sine of the semi-angle, excluding grazing modes.
 
 This CPU readout saves the resulting complex `wave`, point `intensity` and
 `audit_json`. It assumes a periodic field of view, one coherent mode, square

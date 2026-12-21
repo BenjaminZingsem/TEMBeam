@@ -116,12 +116,18 @@ def _array(path: Path):
         return np.lib.format.read_array(stream, allow_pickle=False)
 
 
-def _save_arrays(path: Path, source, audit: dict, **data) -> dict:
+def _fingerprint(source, name):
     import hashlib
     import numpy as np
 
-    audit = {**audit, "input_shape": list(source.shape), "input_dtype": source.dtype.str,
-             "input_c_order_sha256": hashlib.sha256(np.ascontiguousarray(source)).hexdigest()}
+    return {f"{name}_shape": list(source.shape), f"{name}_dtype": source.dtype.str,
+            f"{name}_c_order_sha256": hashlib.sha256(np.ascontiguousarray(source)).hexdigest()}
+
+
+def _save_arrays(path: Path, source, audit: dict, **data) -> dict:
+    import numpy as np
+
+    audit = {**audit, **_fingerprint(source, "input")}
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".tembeam-") as directory:
         tmp = Path(directory) / "data.npz"
         np.savez(tmp, audit_json=json.dumps(audit, allow_nan=False, sort_keys=True), **data)
@@ -144,26 +150,72 @@ def _imaging(args):
     return _save_arrays(args.output, source, result.audit, wave=result.wave, intensity=result.intensity)
 
 
+def _multislice(args):
+    from .wave_transport import ElectrostaticMultislice
+
+    _check_destination(args.output)
+    model = ElectrostaticMultislice(kinetic_energy=args.energy, pixel_size=args.pixel_size,
+                                   slice_thickness=args.slice_thickness, substeps=args.substeps)
+    source, potential = _array(args.wave), _array(args.potential)
+    result = model.apply(source, potential)
+    audit = {**result.audit, **_fingerprint(potential, "potential")}
+    return _save_arrays(args.output, source, audit, wave=result.wave, intensity=result.intensity)
+
+
 def _transfer(args):
     from .transfer_maps import RoundLensSection
 
     _check_destination(args.output)
-    section = RoundLensSection.model_validate_json(args.section.read_bytes()).prepare()
+    spec = RoundLensSection.model_validate_json(args.section.read_bytes())
     rays = _array(args.rays)
+    if args.screen_si is None and (args.refinements is not None or args.halvings is not None):
+        raise ValueError("--refinements and --halvings require --screen-si")
+    if args.mixed and args.cuda is None:
+        raise ValueError("--mixed requires --cuda DEVICE")
     if args.direct:
         if args.check or args.half_widths_si is not None or args.chief_si is not None or args.order:
             raise ValueError("--direct does not take expansion or comparison options")
+        section = spec.prepare()
         audit = {**section.audit(), "method": "round_lens_direct_v1",
                  "limits": "RK4 in +z; sampled stages only. No events, phase or error guarantee."}
         return _save_arrays(args.output, rays, audit, direct=section.trace_si(rays))
     if args.half_widths_si is None:
         raise ValueError("specify --half-widths-si X Y U V or --direct")
-    model = section.expand_si(args.chief_si or [0.] * 4, args.half_widths_si, order=args.order or 3)
+    chief = args.chief_si or [0.] * 4
+    if args.screen_si is not None:
+        from .transfer_validation import screen_si
+
+        screened = screen_si(spec, chief, args.half_widths_si, order=args.order or 3,
+                             position_tolerance_m=args.screen_si[0], slope_tolerance=args.screen_si[1],
+                             refinements=args.refinements or 0,
+                             halvings=2 if args.halvings is None else args.halvings)
+        states, used = screened.transport_si(rays)
+        selected = screened.model or screened.section
+        audit = {**selected.audit(), "screen": screened.evidence,
+                 "mapped_count": int(used.sum()), "direct_count": int((~used).sum())}
+        outputs = {"states": states, "used_map": used}
+        if args.check:
+            from .transfer_validation import _maxima
+            outputs["direct"] = screened.section.trace_si(rays)
+            audit["selected_vs_direct"] = _maxima(states, outputs["direct"])
+        return _save_arrays(args.output, rays, audit, **outputs)
+    section = spec.prepare()
+    model = section.expand_si(chief, args.half_widths_si, order=args.order or 3)
     audit = model.audit()
-    outputs = {"predicted": model.predict_si(rays)}
+    evaluator = model
+    if args.cuda is not None:
+        from .map_acceleration import CudaTransferMap
+        evaluator = CudaTransferMap(model, device=args.cuda, precision="mixed" if args.mixed else "float64")
+        audit["evaluation"] = evaluator.audit()
+    outputs = {"predicted": evaluator.predict_si(rays)}
     if args.check:
         outputs["direct"] = section.trace_si(rays)
-        audit["comparison"] = model._compare(rays, outputs["direct"])
+        if args.cuda is None:
+            audit["comparison"] = model._compare(rays, outputs["direct"])
+        else:
+            from .transfer_validation import _maxima
+            audit["cuda_vs_direct"] = _maxima(outputs["predicted"], outputs["direct"])
+            audit["cuda_vs_cpu_map"] = _maxima(outputs["predicted"], model.predict_si(rays))
     return _save_arrays(args.output, rays, audit, **outputs)
 
 
@@ -184,13 +236,28 @@ def _parser() -> argparse.ArgumentParser:
     wave.add_argument("--aperture", help="circular semi-angle, e.g. '10 mrad'")
     wave.add_argument("--propagation", choices=("angular_spectrum", "paraxial"), default="angular_spectrum")
     wave.add_argument("-o", "--output", required=True, type=Path, help="new .npz archive")
+    slices = commands.add_parser("multislice", help="propagate a scalar wave through electrostatic slices")
+    slices.add_argument("wave", type=Path, help="complex entrance .npy (y,x)")
+    slices.add_argument("potential", type=Path, help="real potential .npy (z,y,x) in volts, increasing z")
+    slices.add_argument("--energy", required=True)
+    slices.add_argument("--pixel-size", required=True)
+    slices.add_argument("--slice-thickness", required=True)
+    slices.add_argument("--substeps", type=int, default=1)
+    slices.add_argument("-o", "--output", required=True, type=Path)
     transfer = commands.add_parser("transfer-map", help="static round-lens map or direct axial RK4")
     transfer.add_argument("section", type=Path, help="RoundLensSection JSON")
     transfer.add_argument("rays", type=Path, help="N x 4 NumPy .npy in x_m, y_m, px/pz, py/pz")
     transfer.add_argument("--chief-si", nargs=4, type=float, metavar=("X", "Y", "U", "V"))
     transfer.add_argument("--half-widths-si", nargs=4, type=float, metavar=("X", "Y", "U", "V"))
     transfer.add_argument("--order", type=int, choices=(3, 5), help="ray expansion degree (default 3)")
-    transfer.add_argument("--direct", action="store_true", help="trace each input instead of mapping")
+    mode = transfer.add_mutually_exclusive_group()
+    mode.add_argument("--direct", action="store_true", help="trace each input instead of mapping")
+    mode.add_argument("--screen-si", type=float, nargs=2, metavar=("METRES", "SLOPE"),
+                      help="sampled position and slope tolerances for CPU map/direct selection")
+    mode.add_argument("--cuda", type=int, metavar="DEVICE", help="evaluate polynomial on CUDA via CuPy")
+    transfer.add_argument("--mixed", action="store_true", help="use FP32 for CUDA nonlinear terms")
+    transfer.add_argument("--refinements", type=int, help="allowed step and field refinements (default 0)")
+    transfer.add_argument("--halvings", type=int, help="allowed map half-width reductions (default 2)")
     transfer.add_argument("--check", action="store_true", help="also save and compare same-step direct rays")
     transfer.add_argument("-o", "--output", required=True, type=Path, help="new .npz archive")
     lens = commands.add_parser("lens-profile", help="audit an isolated axial Glaser profile",
@@ -226,6 +293,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _execute(args: argparse.Namespace) -> dict:
+    if args.command == "multislice":
+        return _multislice(args)
     if args.command == "phase-contrast":
         return _imaging(args)
     if args.command == "transfer-map":

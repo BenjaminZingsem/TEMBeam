@@ -32,25 +32,28 @@ class CoherentImage:
     audit: dict
 
 
-class CoherentImaging(StrictModel):
-    """Single coherent mode at fixed energy, square object-referred pixels.
+def _absolute_bins(n: int) -> np.ndarray:
+    """Unsigned distances to DC in FFT order, exact at rational sampling thresholds."""
+    i = np.arange(n)
+    return np.minimum(i, n - i)
 
-    Input array order is (y, x), increasing along each Cartesian axis.
-    The forward wave is exp(i k z); the common axial carrier is omitted.
-    Positive defocus is downstream propagation, not positive underfocus.
-    For s = wavelength * transverse frequency (cycles per metre), the
-    paraxial transfer is exp(-i*pi*(defocus*s² + Cs*s⁴/2)/wavelength).
-    The default replaces only defocus*s² with 2*defocus*(1-sqrt(1-s²)).
-    A circular aperture admits s <= sin(aperture semi-angle).
-    """
+
+def _complex_wave(wave: np.ndarray, name: str) -> np.ndarray:
+    if (not isinstance(wave, np.ndarray) or np.ma.isMaskedArray(wave)
+            or wave.dtype.kind != "c" or wave.dtype.itemsize not in (8, 16)
+            or wave.ndim != 2 or min(wave.shape) < 2):
+        raise ValueError(f"{name} must be a complex64 or complex128 array of shape (ny, nx), both >= 2")
+    if not np.isfinite(wave).all():
+        raise ValueError(f"{name} must contain finite values")
+    return np.asarray(wave, dtype=np.complex128)
+
+
+class _WaveGrid(StrictModel):
+    """Shared monoenergetic reference and square sampling pitch."""
 
     model_config = ConfigDict(frozen=True)
     kinetic_energy: Energy
     pixel_size: Length
-    defocus: Length = "0 m"
-    spherical_aberration: Length = "0 m"
-    aperture: Angle | None = None
-    propagation: Literal["angular_spectrum", "paraxial"] = "angular_spectrum"
 
     @property
     def wavelength_m(self) -> float:
@@ -62,13 +65,37 @@ class CoherentImaging(StrictModel):
         return _PLANCK_J_S / momentum
 
     @model_validator(mode="after")
-    def _validate_si(self) -> "CoherentImaging":
+    def _validate_grid(self) -> "_WaveGrid":
         for name, quantity, unit in (
             ("kinetic_energy", self.kinetic_energy, "J"),
             ("pixel_size", self.pixel_size, "m"),
         ):
             if not 0 < si_value(quantity, unit) < math.inf:
                 raise ValueError(f"{name} must be finite and positive in SI")
+        if not 0 < self.wavelength_m < math.inf:
+            raise ValueError("electron wavelength is outside floating-point range")
+        return self
+
+
+class CoherentImaging(_WaveGrid):
+    """Single coherent mode at fixed energy, square object-referred pixels.
+
+    Input array order is (y, x), increasing along each Cartesian axis.
+    The forward wave is exp(i k z); the common axial carrier is omitted.
+    Positive defocus is downstream propagation, not positive underfocus.
+    For s = wavelength * transverse frequency (cycles per metre), the
+    paraxial transfer is exp(-i*pi*(defocus*s² + Cs*s⁴/2)/wavelength).
+    The default replaces only defocus*s² with 2*defocus*(1-sqrt(1-s²)).
+    A circular aperture admits s <= sin(aperture semi-angle).
+    """
+
+    defocus: Length = "0 m"
+    spherical_aberration: Length = "0 m"
+    aperture: Angle | None = None
+    propagation: Literal["angular_spectrum", "paraxial"] = "angular_spectrum"
+
+    @model_validator(mode="after")
+    def _validate_si(self) -> "CoherentImaging":
         for value in (self.defocus, self.spherical_aberration):
             if not math.isfinite(si_value(value, "m")):
                 raise ValueError("defocus and spherical aberration must be finite in metres")
@@ -76,8 +103,6 @@ class CoherentImaging(StrictModel):
             angle = si_value(self.aperture, "rad")
             if self.aperture.to_base_units().units != u.rad or not 0 < angle < math.pi / 2:
                 raise ValueError("aperture requires an explicit semi-angle between 0 and pi/2")
-        if not 0 < self.wavelength_m < math.inf:
-            raise ValueError("electron wavelength is outside floating-point range")
         return self
 
     def apply(self, exit_wave: np.ndarray) -> CoherentImage:
@@ -86,14 +111,8 @@ class CoherentImaging(StrictModel):
         Periodic boundaries, no padding, no detector response. Resolve an
         isolated object by testing larger fields of view and finer pixels.
         """
-        if (not isinstance(exit_wave, np.ndarray) or np.ma.isMaskedArray(exit_wave)
-                or exit_wave.dtype.kind != "c" or exit_wave.dtype.itemsize not in (8, 16)
-                or exit_wave.ndim != 2 or min(exit_wave.shape) < 2):
-            raise ValueError("exit_wave must be a complex64 or complex128 array of shape (ny, nx), both >= 2")
-        if not np.isfinite(exit_wave).all():
-            raise ValueError("exit_wave must contain finite values")
         with np.errstate(over="raise", divide="raise", invalid="raise"):
-            return self._transfer(np.asarray(exit_wave, dtype=np.complex128))
+            return self._transfer(_complex_wave(exit_wave, "exit_wave"))
 
     def _transfer(self, wave: np.ndarray) -> CoherentImage:
         ny, nx = wave.shape
@@ -106,27 +125,33 @@ class CoherentImaging(StrictModel):
         scale = lam / pitch
         if not math.isfinite(max(period_x, period_y)) or not math.isfinite(scale):
             raise ValueError("unrepresentable spatial grid")
-        sx = scale * np.fft.fftfreq(nx)
-        sy = scale * np.fft.fftfreq(ny)
+        kx, ky = _absolute_bins(nx), _absolute_bins(ny)
+        sx, sy = scale * (kx / nx), scale * (ky / ny)
         x2, y2 = sx * sx, sy * sy
         if min(x2[1], y2[1]) <= 0:
             raise ValueError("unrepresentable spatial frequencies")
-        cutoff2 = math.inf if angle is None else math.sin(angle)**2
+        cutoff = math.inf if angle is None else math.sin(angle)
+        cutoff2 = cutoff**2
         if min(cutoff2, float(x2.max() + y2.max())) >= 1.0:
             raise ValueError("grid includes grazing or evanescent modes; supply a smaller aperture")
+        if angle is not None:
+            # Closed pupil: allow roundoff in pitch, scale, sine and radial norm.
+            # Never extend this allowance to grazing or evanescent bins.
+            cutoff += 8 * math.ulp(cutoff)
+            cutoff2 = min(cutoff**2, math.nextafter(1., 0.))
 
         spectrum = np.fft.fft2(wave, norm="ortho")
         if not np.isfinite(spectrum).all():
             raise ValueError("exit_wave spectrum is outside floating-point range")
         # Tile only the transfer and reductions: the FFT still spans both axes.
         total = passed = discrepancy = edge = max_s2 = 0.0
-        near_edge_x = np.abs(sx) >= 0.45 * scale
+        near_edge_x, near_edge_y = 20 * kx >= 9 * nx, 20 * ky >= 9 * ny
         for start in range(0, ny, 128):
             rows = slice(start, start + 128)
             tile = spectrum[rows]
             power = np.abs(tile)**2
             total += float(power.sum())
-            near_edge = near_edge_x | (np.abs(sy[rows, None]) >= 0.45 * scale)
+            near_edge = near_edge_x | near_edge_y[rows, None]
             edge += float(np.sum(power, where=near_edge))
             s2 = x2 + y2[rows, None]
             blocked = s2 > cutoff2
@@ -161,8 +186,9 @@ class CoherentImaging(StrictModel):
             raise ValueError("transfer phase cannot resolve radians in float64")
         # Bound phase variation over one grid step *inside* the retained band.
         # Absolute contributions add; opposite-signed terms may partially cancel.
-        max_x = float(np.max(np.abs(sx), where=x2 <= cutoff2, initial=0.0))
-        max_y = float(np.max(np.abs(sy), where=y2 <= cutoff2, initial=0.0))
+        max_kx = int(kx[x2 <= cutoff2].max())
+        max_ky = int(ky[y2 <= cutoff2].max())
+        max_x, max_y = float(sx[max_kx]), float(sy[max_ky])
         slope_m = abs(z) / root if self.propagation == "angular_spectrum" else abs(z)
         step = math.tau * max(max_x / period_x, max_y / period_y) * (slope_m + abs(cs) * max_s2)
         if not math.isfinite(step):
@@ -171,9 +197,9 @@ class CoherentImaging(StrictModel):
         warnings = []
         if max_s2 == 0:
             warnings.append("Only the constant mode fits the pupil. Increase the field of view.")
-        if angle is not None and math.sin(angle) >= 0.5 * scale:
+        if angle is not None and cutoff >= 0.5 * scale:
             warnings.append("The full pupil does not fit strictly inside the Nyquist boundary.")
-        if 2 * max(max_x, max_y) >= 0.5 * scale:
+        if 4 * max_kx >= nx or 4 * max_ky >= ny:
             warnings.append("Intensity may alias: differences of passed frequencies can reach Nyquist.")
         if step >= math.pi:
             warnings.append("Transfer phase can be undersampled. Check a larger field of view.")

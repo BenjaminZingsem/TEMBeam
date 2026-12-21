@@ -17,12 +17,16 @@ from .fields import GlaserRoundLensField
 from .units import Energy, Length, si_value
 
 
+class ExpansionDomainError(ValueError):
+    """The retained polynomial does not fit the section's sampled domain."""
+
+
 def _native():
     try:
         import tembeam_core
-        return tembeam_core._round_lens_map_v1, tembeam_core._round_lens_direct_v1
+        return tembeam_core._round_lens_map_v2, tembeam_core._round_lens_direct_v1
     except (ImportError, AttributeError) as exc:
-        raise RuntimeError("rebuild tembeam_core with round-lens map v1 support") from exc
+        raise RuntimeError("rebuild tembeam_core with guarded round-lens map v2 support") from exc
 
 
 def _states(rays):
@@ -40,6 +44,18 @@ def _states(rays):
     if not np.isfinite(q).all():
         raise ValueError("ray coordinates must be finite")
     return q
+
+
+def _validate_box(c, w):
+    """Reject unresolved boxes and probes before normalizing any offsets."""
+    with np.errstate(over="raise", invalid="raise"):
+        if not np.all((c-w < c-w/2) & (c-w/2 < c) & (c < c+w/2) & (c+w/2 < c+w)):
+            raise ValueError("half-widths must give distinct finite boundaries and interior probes")
+        # Rounding an endpoint when |c| >> w can move it appreciably
+        # outside the normalized unit box or change the requested width.
+        for side in (-1., 1.):
+            if not np.all(np.abs(((c+side*w)-c)/w-side) <= 1e-10):
+                raise ValueError("poorly resolved expansion box at this chief; increase the widths")
 
 
 class RoundLensSection(StrictModel):
@@ -66,8 +82,12 @@ class RoundLensSection(StrictModel):
         p = math.sqrt(energy) * math.sqrt(energy / c**2 + 2 * ELECTRON_MASS_KG)
         if not 0 < p < math.inf:
             raise ValueError("electron momentum outside FP64 range")
-        z = np.linspace(start, stop, 2 * self.steps + 1)
-        if not np.all(np.diff(z) > 0) or not math.isfinite(stop-start):
+        if not math.isfinite(stop-start):
+            raise ValueError("unrepresentable axial span")
+        # Form all stages relative to the entrance. Adding a large common
+        # z origin first can round distinct internal nodes to the same point.
+        z = np.linspace(0., stop-start, 2 * self.steps + 1)
+        if not np.all(np.diff(z) > 0):
             raise ValueError("unrepresentable axial grid")
         b = np.zeros((len(z), 10))
         for lens in self.lenses:
@@ -85,7 +105,7 @@ class RoundLensSection(StrictModel):
             # the denominator. The vacuum Laplace recurrence gives the
             # axial coefficients. Div B = 0 fixes the paired radial terms.
             with np.errstate(over="raise", divide="raise", invalid="raise"):
-                t = (z - center) / a
+                t = (z - (center-start)) / a
                 d = 1 / (1 + t*t)
                 previous, current = 0., d
                 for j in range((self.field_order+1)//2):
@@ -150,11 +170,16 @@ class PreparedSection:
         if any(np.ma.isMaskedArray(v) or hasattr(v, "units") for v in (chief, half_widths)):
             raise ValueError("masked expansion parameters")
         q, w = _states([chief, half_widths])
-        with np.errstate(over="raise"):
-            if not ((q-w < q) & (q < q+w)).all():
-                raise ValueError("expansion half-widths must give distinct finite boundaries")
-        powers, rows = _native()[0](*self._args(), q.tolist(), w.tolist(), order)
-        return TransferMap(self, _immutable(q), _immutable(w), _immutable(powers), _immutable(rows), order)
+        _validate_box(q, w)
+        # Native v2 tracks a tail estimate in addition to retained terms.
+        try:
+            powers, rows, needs_check = _native()[0](*self._args(), q.tolist(), w.tolist(), order)
+        except ValueError as exc:
+            if "sampled radius/slope outside" not in str(exc):
+                raise
+            raise ExpansionDomainError(str(exc)) from exc
+        return TransferMap(self, _immutable(q), _immutable(w), _immutable(powers),
+                           _immutable(rows), order, needs_check)
 
 
 @dataclass(frozen=True, eq=False)
@@ -165,6 +190,7 @@ class TransferMap:
     exponents: np.ndarray
     coefficients: np.ndarray
     order: int
+    requires_direct_check: bool = False
 
     def predict_si(self, rays, *, order=None):
         """Return out-of-box errors rather than extrapolating or silently tracing."""
@@ -182,8 +208,15 @@ class TransferMap:
         rows = (4 * 1024**2) // (count * 8)
         for i in range(0, len(q), rows):
             batch = slice(i, i + rows)
+            if self.requires_direct_check:
+                # trace_si rejects invalid intermediate sampled states too.
+                self.section.trace_si(q[batch])
             u = (q[batch]-self.chief) / self.half_widths
             result[batch] = self._evaluate(u, count)
+        if (not np.isfinite(result).all()
+                or np.any(np.hypot(*result[:, :2].T) > self.section.radius_m)
+                or np.any(np.hypot(*result[:, 2:].T) > self.section.max_slope)):
+            raise ValueError("polynomial exit outside the declared domain; trace directly")
         return result
 
     def _evaluate(self, u, count):
@@ -201,12 +234,14 @@ class TransferMap:
     def audit(self):
         return {
             **self.section.audit(),
-            "method": "round_lens_taylor_v1",
+            "method": "round_lens_taylor_v2",
             "map_order": self.order,
+            "requires_direct_check": self.requires_direct_check,
+            "sampled_stage_margin_fraction": 0.05,
             "chief": self.chief.tolist(), "half_widths": self.half_widths.tolist(),
             "variables": "(ray - chief) / half_widths",
             "powers": self.exponents.tolist(), "coefficients": self.coefficients.tolist(),
-            "limits": "RK4 in +z; bounds on sampled polynomial stages only. No events, phase or error guarantee.",
+            "limits": "Sampled RK4 stages with FP64 Taylor tail estimates. No interval, path or accuracy guarantee.",
         }
 
     def compare_si(self, rays):

@@ -140,6 +140,99 @@ impl<const N: usize> RayValue for Jet<N> {
     }
 }
 
+// For the normalized unit box, bound the absolute contribution of all
+// omitted powers at each RK stage. This is a Taylor model estimate in
+// ordinary FP64, not outward-rounded interval arithmetic or a bound on
+// the continuous orbit, the field law or RK discretization error.
+#[derive(Copy, Clone)]
+struct Guard<const N: usize> {
+    poly: Jet<N>,
+    tail: f64,
+}
+
+impl<const N: usize> Guard<N> {
+    fn norms(poly: Jet<N>) -> [f64; 6] {
+        let edges = [0, 1, 5, 15, 35, 70, 126];
+        let mut result = [0.; 6];
+        for i in 0..if N == CUBIC { 4 } else { 6 } {
+            result[i] = poly.0[edges[i]..edges[i + 1]].iter().map(|x| x.abs()).sum();
+        }
+        result
+    }
+
+    fn from_jet(poly: Jet<N>) -> Self {
+        Self { poly, tail: 0. }
+    }
+}
+
+impl<const N: usize> Add for Guard<N> {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self {
+            poly: self.poly + b.poly,
+            tail: self.tail + b.tail,
+        }
+    }
+}
+impl<const N: usize> Sub for Guard<N> {
+    type Output = Self;
+    fn sub(self, b: Self) -> Self {
+        Self {
+            poly: self.poly - b.poly,
+            tail: self.tail + b.tail,
+        }
+    }
+}
+impl<const N: usize> Mul<f64> for Guard<N> {
+    type Output = Self;
+    fn mul(self, b: f64) -> Self {
+        Self {
+            poly: self.poly * b,
+            tail: self.tail * b.abs(),
+        }
+    }
+}
+impl<const N: usize> Mul for Guard<N> {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        let a_norm = Self::norms(self.poly);
+        let b_norm = Self::norms(b.poly);
+        let degree = if N == CUBIC { 3 } else { 5 };
+        let mut tail =
+            self.tail * (b_norm.iter().sum::<f64>() + b.tail) + b.tail * a_norm.iter().sum::<f64>();
+        let mut omitted = 0.;
+        for i in 1..=degree {
+            omitted += b_norm[degree + 1 - i];
+            tail += a_norm[i] * omitted;
+        }
+        Self {
+            poly: self.poly * b.poly,
+            tail,
+        }
+    }
+}
+
+impl<const N: usize> RayValue for Guard<N> {
+    fn constant(x: f64) -> Self {
+        Self::from_jet(Jet::constant(x))
+    }
+    fn root(self) -> Self {
+        // Only called on A = 1 + u² + v². For polynomial P representing
+        // sqrt(A), the error is (A - P²)/(sqrt(A) + P), with sqrt(A) >= 1.
+        let mut p = Self::from_jet(self.poly.root());
+        let lower = 1. + p.poly.0[0] - p.poly.0[1..].iter().map(|x| x.abs()).sum::<f64>();
+        p.tail = if lower > 0. {
+            (self - p * p).bound() / lower
+        } else {
+            f64::INFINITY
+        };
+        p
+    }
+    fn bound(self) -> f64 {
+        self.poly.bound() + self.tail
+    }
+}
+
 type State<T> = [T; 4];
 // Interleaved q/p times axial and radial/r coefficients of 1, r², …, r⁸.
 type Field = [f64; 10];
@@ -223,7 +316,7 @@ fn validate(fields: &[Field], h: f64, radius: f64, slope: f64) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn _round_lens_map_v1(
+fn _round_lens_map_v2(
     py: Python<'_>,
     fields: Vec<Field>,
     h: f64,
@@ -232,7 +325,7 @@ fn _round_lens_map_v1(
     chief: State<f64>,
     widths: State<f64>,
     order: usize,
-) -> PyResult<(Vec<[u8; 4]>, Vec<Vec<f64>>)> {
+) -> PyResult<(Vec<[u8; 4]>, Vec<Vec<f64>>, bool)> {
     validate(&fields, h, radius, slope)?;
     if !widths.iter().all(|x| x.is_finite() && *x > 0.) {
         return Err(PyValueError::new_err(
@@ -255,16 +348,30 @@ fn coefficients<const N: usize>(
     slope: f64,
     chief: State<f64>,
     widths: State<f64>,
-) -> Result<(Vec<[u8; 4]>, Vec<Vec<f64>>), &'static str> {
+) -> Result<(Vec<[u8; 4]>, Vec<Vec<f64>>, bool), &'static str> {
     let initial = std::array::from_fn(|i| {
         let mut term = Jet::<N>::constant(chief[i]);
         term.0[1 + i] = widths[i];
         term
     });
-    let map = select(fields)(initial, fields, h, radius, slope)?;
+    // Keep headroom for floating point effects. When the enclosure grows
+    // too wide, the smaller retained polynomial may still be useful, but
+    // the caller must check each requested trajectory directly.
+    let guarded = select(fields)(
+        initial.map(Guard::from_jet),
+        fields,
+        h,
+        0.95 * radius,
+        0.95 * slope,
+    );
+    let (map, direct_required) = match guarded {
+        Ok(q) => (q.map(|x| x.poly), false),
+        Err(_) => (select(fields)(initial, fields, h, radius, slope)?, true),
+    };
     Ok((
         POWERS[..N].to_vec(),
         map.iter().map(|j| j.0.to_vec()).collect(),
+        direct_required,
     ))
 }
 
@@ -288,7 +395,7 @@ fn _round_lens_direct_v1(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(_round_lens_map_v1, module)?)?;
+    module.add_function(wrap_pyfunction!(_round_lens_map_v2, module)?)?;
     module.add_function(wrap_pyfunction!(_round_lens_direct_v1, module)?)?;
     Ok(())
 }
