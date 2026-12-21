@@ -150,7 +150,14 @@ Choose three controls independently:
   (default) reproduces the scene lens law. Orders 5, 7 and 9 use additional
   derivatives of its prescribed on-axis profile. They do not change the
   standard scene solver. The section must fit inside each lens validity
-  region and have radius strictly smaller than every Glaser length scale.
+  region and by default have radius strictly smaller than every Glaser
+  length scale. With `"radial_domain": "local_series"`, a slab away from
+  the lens centre may instead use a radius below `hypot(scale, d)`, where
+  d is the minimum distance from the centre to that axial interval.
+  This follows from the radial expansion parameter
+  `r² / (scale − i(z − centre))²`. It only ensures series convergence.
+  Near the limit even ninth order can be inaccurate; test field order
+  and step refinement against the independent harmonic reference.
 - `--order` changes the ray expansion, not the field. Check independent rays
   at the centre, edges and interior. If the error matters for the requested
   observable, try smaller boxes, higher degree or direct tracing. A small
@@ -238,6 +245,92 @@ nonlinear terms use FP32. Test the change against the observable and domain
 of interest. Time setup separately from warm reuse. For device input, order
 producer streams before evaluation; the call synchronizes to check status.
 There is no automatic backend switch.
+
+## Trace a column with apertures
+
+The 0.3.0 Python package uses the unchanged 0.2.0 native extension.
+Build it as described below. Save this as `column.json` alongside the
+`rays.npy` array described above. This example starts with an offset,
+rolled elliptical stop in a drift. The lens field is defined only on
+the second slab. To model overlapping fringes, include each contributing
+lens on **every** slab where it acts.
+
+```json
+{
+  "planes": [
+    {
+      "name": "entrance stop",
+      "origin_xy": ["10 um", "0 um"],
+      "roll": "20 deg",
+      "aperture_semiaxes": ["90 um", "30 um"],
+      "section": {
+        "kinetic_energy": "300 keV", "start_z": "-9 mm", "stop_z": "-8 mm",
+        "radius": "1 mm", "max_slope": 0.25, "steps": 4, "lenses": []
+      }
+    },
+    {
+      "name": "image",
+      "section": {
+        "kinetic_energy": "300 keV", "start_z": "-8 mm", "stop_z": "8 mm",
+        "radius": "0.8 mm", "max_slope": 0.18, "steps": 128, "field_order": 7,
+        "lenses": [{
+          "peak_magnetic_field": "0.35 T", "center": ["0 m", "0 m", "0 m"],
+          "characteristic_length": "2 mm", "validity_radius": "0.8 mm",
+          "validity_axial_domain": ["-10 mm", "10 mm"]
+        }]
+      },
+      "screen": {
+        "chief": [0, 0, 0, 0], "half_widths": [0.00006, 0.00006, 0.003, 0.003],
+        "position_tolerance_m": 1e-10, "slope_tolerance": 1e-7, "refinements": 3
+      }
+    }
+  ]
+}
+```
+
+```sh
+tembeam column column.json rays.npy --batch-rows 8192 -o stack
+tembeam column column.json rays.npy --batch-rows 8192 -o stack --resume
+```
+
+The input and output coordinates are global `x_m, y_m, px/pz, py/pz`,
+for strictly forward, monoenergetic rays. Adjacent exit/entrance z
+and energy must match exactly after SI conversion; reuse the same
+quantities. Each slab's local +x axis rotates from global +x towards
++y by `roll`, about the translated optical axis `origin_xy`. These frame
+changes do not create kicks. Slopes rotate with positions. Specify
+aperture semiaxes, local lens axes and map boxes in this local frame.
+An optional `--weights weights.npy` gives one nonnegative weight per
+source row (default 1). The solver never renormalizes survivors.
+
+- The direct solver traces through the last aperture. Its exit-plane
+  mask blocks normalized elliptical radii ≥ 1 − 8 machine epsilons;
+  rays within numerical uncertainty of the rim need a refinement check.
+  A validity violation stops the batch. There is no model for scattering,
+  material thickness, backward motion or continuous wall impacts.
+- Omit `screen` for direct transport. After the last stop, screened
+  sections use maps only inside accepted boxes and trace other rays
+  directly on the selected mesh. Errors can accumulate. Compare
+  `Column.model_validate_json(...).prepare().trace_si(q, direct=True)`
+  in `tembeam.column` with the mapped result on held-out rays. This
+  isolates map error; also vary field order and step count separately.
+  `--cuda 0` uses CuPy only for accepted maps. Add `--mixed` for FP32
+  nonlinear terms. GPU pilot errors must fit 10% of each tolerance
+  relative to the CPU map. These sample checks are not error bounds.
+- Keep the inputs immutable. Use a new directory and one writer per job.
+  `--resume` checks the job identity and completed batches before reuse;
+  it also verifies a completed job. Stale or damaged results fail closed.
+  Use a fresh directory after changing inputs, software or batch size.
+  Ctrl+C can leave a partial run. Only a verified `manifest.json`
+  denotes completion. The reported array size excludes scratch, file
+  cache, input, model, preparation and GPU storage.
+- `job.json` records hashes, geometry and numerical choices.
+  In each `rows-START-END.npz` (exclusive end), `states[plane,row,:]`
+  is the global exit state **before** the aperture; `arrived` distinguishes
+  missing states (NaN). `used_map` records actual use. `blocked_at[row]`
+  is the first blocking plane (zero-based), or −1 for transmission.
+  Use the batch row index plus START for source identity when reading
+  a batch. Load with `numpy.load(path, allow_pickle=False)`.
 
 ## Propagate a wave through electrostatic slices
 

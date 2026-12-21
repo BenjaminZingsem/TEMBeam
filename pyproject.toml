@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tembeam"
-version = "0.2.0"
+version = "0.3.0"
 description = "Unit-aware relativistic electron transport for TEM optics"
 readme = "README.md"
 requires-python = ">=3.11"

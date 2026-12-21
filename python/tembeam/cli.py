@@ -244,6 +244,15 @@ def _parser() -> argparse.ArgumentParser:
     slices.add_argument("--slice-thickness", required=True)
     slices.add_argument("--substeps", type=int, default=1)
     slices.add_argument("-o", "--output", required=True, type=Path)
+    column = commands.add_parser("column",help="trace a stack of +z sections in resumable batches")
+    column.add_argument("spec",type=Path,help="column JSON")
+    column.add_argument("rays",type=Path,help="N x 4 .npy in x_m, y_m, px/pz, py/pz")
+    column.add_argument("--weights",type=Path,help="optional N nonnegative .npy weights")
+    column.add_argument("--cuda",type=int,metavar="DEVICE",help="CUDA evaluation of accepted maps")
+    column.add_argument("--mixed",action="store_true",help="FP32 CUDA nonlinear terms")
+    column.add_argument("--batch-rows",type=int,default=16384)
+    column.add_argument("--resume",action="store_true",help="verify and reuse complete batches")
+    column.add_argument("-o","--output",type=Path,required=True,help="job directory")
     transfer = commands.add_parser("transfer-map", help="static round-lens map or direct axial RK4")
     transfer.add_argument("section", type=Path, help="RoundLensSection JSON")
     transfer.add_argument("rays", type=Path, help="N x 4 NumPy .npy in x_m, y_m, px/pz, py/pz")
@@ -293,6 +302,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _execute(args: argparse.Namespace) -> dict:
+    if args.command == "column":
+        from .column_job import run_column
+        return run_column(args.spec,args.rays,args.output,weights=args.weights,batch_rows=args.batch_rows,
+                          resume=args.resume,device=args.cuda,precision="mixed" if args.mixed else "float64")
     if args.command == "multislice":
         return _multislice(args)
     if args.command == "phase-contrast":

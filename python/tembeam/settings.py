@@ -268,7 +268,7 @@ class AuthoringProvenance(StrictModel):
 
     interface: Literal["python_script", "gui", "service", "imported_json"] = "python_script"
     application: str = Field(default="tembeam", min_length=1)
-    application_version: str = Field(default="0.2.0", min_length=1)
+    application_version: str = Field(default="0.3.0", min_length=1)
     source_uri: str | None = Field(default=None, min_length=1)
     exported_script_uri: str | None = Field(default=None, min_length=1)
     parent_scene_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")

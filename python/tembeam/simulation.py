@@ -680,7 +680,7 @@ class Simulation(StrictModel):
         try:
             return version("tembeam")
         except PackageNotFoundError:
-            return "0.2.0+uninstalled"
+            return "0.3.0+uninstalled"
 
     def run(self):
         validation = self.validate_configuration()

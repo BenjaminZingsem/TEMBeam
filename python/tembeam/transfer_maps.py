@@ -70,6 +70,7 @@ class RoundLensSection(StrictModel):
     max_slope: float = Field(gt=0, strict=True, allow_inf_nan=False)
     steps: int = Field(gt=0, strict=True)
     field_order: Literal[3, 5, 7, 9] = 3
+    radial_domain: Literal["scale", "local_series"] = "scale"
 
     def prepare(self) -> PreparedSection:
         """Freeze an independent SI snapshot and the shared RK4 half-step lattice."""
@@ -99,8 +100,12 @@ class RoundLensSection(StrictModel):
                 raise ValueError("section exceeds the specified lens domain")
             a = si_value(lens.characteristic_length, "m")
             peak = si_value(lens.peak_magnetic_field, "T")
-            if not (0 < radius < a < math.inf):
-                raise ValueError("the radial domain must be strictly inside each Glaser scale")
+            # The harmonic radial series is in (r/(a-i*(z-center)))**2.
+            # An off-centre slab may be wider than a if the nearest pole
+            # of the analytic continuation remains beyond its entire bore.
+            distance = max(start-center, center-stop, 0.) if self.radial_domain == "local_series" else 0.
+            if not (0 < a < math.inf and radius < math.hypot(a,distance) < math.inf):
+                raise ValueError("the radial domain must be strictly inside each Glaser scale or local series radius")
             # d[k] = (d/dt)^k [1/(1+t²)] / k!, via multiplication by
             # the denominator. The vacuum Laplace recurrence gives the
             # axial coefficients. Div B = 0 fixes the paired radial terms.
